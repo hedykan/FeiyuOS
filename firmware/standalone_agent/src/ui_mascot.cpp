@@ -138,14 +138,10 @@ bool load() {
 }
 
 void push(Gfx& g) {
-    for (int y = 0; y < kSize; ++y) {  // one row at a time: index 0 becomes what is behind that row
-        if (!have_frame) {
-            g.fillRect(kLeft, kTop + y, kSize, 1, backdrop[y]);
-            continue;
-        }
-        palette[0] = lgfx::rgb565_t(backdrop[y]);
-        g.pushImage(kLeft, kTop + y, kSize, 1, pixels + y * kSize, lgfx::color_depth_t::palette_8bit, palette);
-    }
+    // On top of the page: palette index 0 is transparent, so what was drawn
+    // under her (rows, boxes, a bubble's tail) shows through.
+    if (!have_frame) return;
+    g.pushImage(kLeft, kTop, kSize, kSize, pixels, 0u, lgfx::color_depth_t::palette_8bit, palette);
 }
 
 void reset_backdrop(uint16_t color) {

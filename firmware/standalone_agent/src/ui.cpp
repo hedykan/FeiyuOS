@@ -357,8 +357,13 @@ uint16_t blend(uint16_t from, uint16_t to, uint8_t t) {
     return static_cast<uint16_t>((r << 11) | (gr << 5) | b);
 }
 
-constexpr int kStageHeight = 40;  // the bottom strip: the mascot and its bubble
+constexpr int kBubbleBottom = kHeight - 4;  // bubbles rise from here, over the rows, beside the mascot
 constexpr int kBoxInset = 8;      // reply text inside its box
+
+// The right edge every reply box and every said line keeps: one column for
+// all rows, as far from the right as the boxes are from the left.  The mascot
+// is drawn over the rows; they do not make way for her.
+int column_right() { return kWidth - kPad - 2; }  // the same margin as the left (kPad + 2)
 
 struct Row {
     String text;
@@ -372,8 +377,8 @@ struct Row {
 
 std::vector<Row> timeline_rows(Gfx& g, const Model& model, int selected) {
     std::vector<Row> rows;
-    const int said_w = kWidth - kPad * 2 - 44 - 14;
-    const int inner = kWidth - kPad * 2 - kBoxInset * 2;
+    const int said_w = column_right() - kPad - 44 - 14;
+    const int inner = column_right() - kPad - 2 - kBoxInset * 2;
     const int count = model.timeline.size();
     for (int i = 0; i < count; ++i) {
         const Entry& e = model.timeline[i];
@@ -405,19 +410,29 @@ std::vector<Row> timeline_rows(Gfx& g, const Model& model, int selected) {
         std::vector<Row> box;
         const uint16_t color = e.status == Status::Failed ? kDanger : e.status == Status::Cancelled ? kMuted : kText;
         if (e.id == speech_id && (!spoken.empty() || !player.idle())) {
-            for (const auto& s : spoken) {
-                for (const auto& line : wrap(g, s, inner)) box.push_back({line, kText, i, false, kBoxInset, true});
+            // What she has said so far, as one paragraph like every other box;
+            // the sentence settling in fades in on its own line below it.
+            String said;
+            for (const auto& sentence : spoken) {
+                const char end = said.isEmpty() ? ' ' : said[said.length() - 1];
+                if (end != ' ' && static_cast<unsigned char>(end) < 0x80 && static_cast<unsigned char>(sentence[0]) < 0x80) said += " ";
+                said += sentence;
             }
-            for (const auto& b : player.bubbles()) {  // the one settling in fades in at the end
+            const bool talking = !player.idle() || speech_open;
+            const int lines = talking ? 0 : i == selected && cursor >= 0 ? 6 : 4;  // done: in short, like the others
+            if (!said.isEmpty()) {
+                for (const auto& line : wrap(g, said, inner, lines)) box.push_back({line, kText, i, false, kBoxInset, true});
+            }
+            for (const auto& b : player.bubbles()) {
                 if (b.phase != speech::Phase::Settling) continue;
                 const uint8_t fade = static_cast<uint8_t>(std::min(255.0f, b.progress * 255.0f));
                 for (const auto& line : wrap(g, b.text, inner)) box.push_back({line, kText, i, false, kBoxInset, true, fade});
             }
             // Done talking and it failed: why, under what was said.
-            if (player.idle() && !speech_open && e.status == Status::Failed && !e.summary.isEmpty()) {
+            if (!talking && e.status == Status::Failed && !e.summary.isEmpty()) {
                 for (const auto& line : wrap(g, e.summary, inner, 2)) box.push_back({line, kDanger, i, false, kBoxInset, true});
             }
-            if (box.size() > 8) box.erase(box.begin(), box.end() - 8);  // the newest lines; all of it in the detail view
+            if (talking && box.size() > 6) box.erase(box.begin(), box.end() - 6);  // the newest lines while she talks
         } else if (!waiting && e.status != Status::Running && !e.summary.isEmpty()) {
             const int lines = i == selected && cursor >= 0 ? 6 : is_last ? 4 : 1;
             for (const auto& line : wrap(g, e.summary, inner, lines)) box.push_back({line, color, i, false, kBoxInset, true});
@@ -440,7 +455,7 @@ void draw_bubble(Gfx& g, const speech::Bubble& b, int right) {
     const int w = right - left;
     const auto lines = wrap(g, b.text, w - 12, 4);
     const int h = static_cast<int>(lines.size()) * kLine + 6;
-    const int bottom = kHeight - 4;
+    const int bottom = kBubbleBottom;
     const float p = b.progress;
     if (b.phase == speech::Phase::Popping) {
         const float cx = left + w / 2.0f, cy = bottom - 20 - h / 2.0f;
@@ -470,10 +485,7 @@ void draw_bubble(Gfx& g, const speech::Bubble& b, int right) {
 // The bottom strip: the bubbles being said; else what the task is doing
 // (a quiet system bubble); else the hint, the draft or a notice.
 void draw_stage_strip(Gfx& g, const Model& model, bool mascot_on) {
-    const int y0 = kHeight - kStageHeight;
     const int right = mascot_on ? mascot::kLeft - 6 : kWidth - kPad;
-    g.fillRect(0, y0, mascot_on ? mascot::kLeft : kWidth, kStageHeight, kBg);
-    if (mascot_on) g.fillRect(mascot::kLeft, y0, mascot::kSize, mascot::kTop - y0, kBg);
     bool said = false;
     for (const auto& b : player.bubbles()) {
         if (b.phase == speech::Phase::Settling) continue;
@@ -485,7 +497,8 @@ void draw_stage_strip(Gfx& g, const Model& model, bool mascot_on) {
     const int span = mascot_on ? mascot::kLeft - 2 : kWidth;
     if (last && (last->status == Status::Running || last->status == Status::Confirm || last->status == Status::Secret)) {
         const int h = kLine + 6;
-        const int top = kHeight - 4 - h;
+        const int top = kBubbleBottom - h;
+        g.fillRoundRect(kPad, top, right - kPad, h, 5, kBg);  // over the rows: its own background
         g.drawRoundRect(kPad, top, right - kPad, h, 5, kSurface);
         if (last->status == Status::Running) {
             draw_stage(g, kPad + 6, top + 3, *last, kBg);
@@ -506,6 +519,25 @@ void draw_stage_strip(Gfx& g, const Model& model, bool mascot_on) {
     }
 }
 
+// Where the bubble being said (or the hint bubble while she thinks or waits)
+// begins: the rows make room for it, like a chat scrolling up.  kHeight - kLine
+// (the hint line) when there is none.  A bubble floating away does not count.
+int speech_top(Gfx& g, const Model& model, bool mascot_on) {
+    const int w = (mascot_on ? mascot::kLeft - 6 : kWidth - kPad) - kPad;
+    int top = kHeight - kLine;
+    bool said = false;
+    for (const auto& b : player.bubbles()) {
+        if (b.phase != speech::Phase::Typing && b.phase != speech::Phase::Holding) continue;
+        said = true;
+        top = std::min<int>(top, kBubbleBottom - static_cast<int>(wrap(g, b.text, w - 12, 4).size()) * kLine - 6);
+    }
+    const Entry* last = model.timeline.empty() ? nullptr : &model.timeline.back();
+    if (!said && last && (last->status == Status::Running || last->status == Status::Confirm || last->status == Status::Secret)) {
+        top = std::min(top, kBubbleBottom - kLine - 6);
+    }
+    return top - 2;
+}
+
 void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
     g.setFont(&cjk::cn12);
     const int count = model.timeline.size();
@@ -514,7 +546,8 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
     const auto& rows = layout.get(g, [&] { return timeline_rows(g, model, selected); });
     const int top = kBarHeight + 2;
     const int region_top = top - 1;
-    const int visible = (kHeight - kStageHeight - region_top) / kLine;
+    // Down to the hint line, or above the bubble being said.
+    const int visible = std::max(1, (speech_top(g, model, mascot_on) - region_top) / kLine);
     const int region_bottom = region_top + visible * kLine;
 
     // Keep the selected entry's block in view (bottom-anchored like a chat).
@@ -559,7 +592,7 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
     g.fillRect(0, kBarHeight, kWidth, top - 1 - kBarHeight, kBg);
     if (mascot_on) mascot::reset_backdrop(kBg);
     compose::clip(g, 0, region_top, kWidth, region_bottom - region_top);  // rows half out while sliding
-    const int said_w = kWidth - kPad * 2 - 44 - 14;
+    const int said_w = column_right() - kPad - 44 - 14;
     for (int r = std::max(0, scroll_px / kLine); r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
         const int y = top + r * kLine - scroll_px;
@@ -574,6 +607,7 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
         const int hl_bottom = std::min(bar_bottom, y - 1 + kLine);
         const bool lit = hl_top < hl_bottom;
         const uint16_t bg = lit && hl_top == y - 1 && hl_bottom == y - 1 + kLine ? kSurface : kBg;
+        const int right = column_right() + 2;  // every row ends at the same column
         g.fillRect(0, y - 1, kWidth, kLine, bg);  // each row clears itself
         if (lit && bg != kSurface) g.fillRect(0, hl_top, kWidth, hl_bottom - hl_top, kSurface);
         if (attention) g.fillRect(0, y - 1, 2, kLine, kWarn);
@@ -588,8 +622,8 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
             g.drawString(e.time, kPad, y);
             text_color(e.status == Status::Cancelled ? kMuted : sel ? kAccent : kText);
             const String said = fit(g, row.text, said_w);
-            g.drawString(said, kWidth - kPad - 14 - g.textWidth(said), y);
-            icon(g, kWidth - kPad - 10, y + 1, e.status, sel);
+            g.drawString(said, right - 16 - g.textWidth(said), y);
+            icon(g, right - 12, y + 1, e.status, sel);
         } else {
             text_color(row.fade == 255 ? row.color : blend(bg, row.color, row.fade));
             g.drawString(row.text, kPad + row.indent, y);
@@ -600,17 +634,18 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
         if (!rows[r].box || (r > 0 && rows[r - 1].box && rows[r - 1].entry == rows[r].entry)) continue;
         int end = r;
         while (end + 1 < static_cast<int>(rows.size()) && rows[end + 1].box && rows[end + 1].entry == rows[r].entry) ++end;
-        const int y_top = top - 1 + r * kLine - scroll_px;
-        const int y_bottom = top - 1 + (end + 1) * kLine - scroll_px;
-        if (y_bottom <= region_top || y_top >= region_bottom) continue;
+        // Cut by the top or bottom of the rows: the outline closes at the cut, so a box is never left open.
+        const int y_top = std::max(top - 1 + r * kLine - scroll_px, region_top);
+        const int y_bottom = std::min(top - 1 + (end + 1) * kLine - scroll_px, region_bottom);
+        if (y_bottom - y_top < 6) continue;
         const bool sel = rows[r].entry == selected && cursor >= 0;
-        g.drawRoundRect(kPad + 2, y_top, kWidth - kPad * 2 - 4, y_bottom - y_top, 4, sel ? kAccent : kSurface);
+        g.drawRoundRect(kPad + 2, y_top, column_right() - kPad - 2, y_bottom - y_top, 4, sel ? kAccent : kSurface);
     }
     compose::unclip(g);
 
-    // Clear what the rows did not cover, down to the stage.
+    // Clear what the rows did not cover, down to the hint line (the mascot's corner is drawn last).
     const int rows_end = std::clamp(top - 1 + static_cast<int>(rows.size()) * kLine - scroll_px, region_top, region_bottom);
-    g.fillRect(0, rows_end, kWidth, kHeight - kStageHeight - rows_end, kBg);
+    g.fillRect(0, rows_end, kWidth, kHeight - kLine - rows_end, kBg);
     if (count == 0) {
         g.setTextColor(kMuted, kBg);
         g.drawCentreString("还没有对话", kWidth / 2, 46);
@@ -1185,9 +1220,14 @@ void render_views(bool force) {
         force = true;
     }
     const uint32_t current = version();
-    // Mascot frames: its corner only.
+    // Mascot frames: her corner only, the page under it painted again and her over it.
     if (!force && current == drawn_version && mascot_live && mascot::due() && mascot::load()) {
-        compose::area({mascot::kLeft, mascot::kTop, mascot::kSize, mascot::kSize}, [](Gfx& g) { mascot::push(g); });
+        const Model model = snapshot();
+        const PageSpec& under = page_of(current_page);
+        compose::area({mascot::kLeft, mascot::kTop, mascot::kSize, mascot::kSize}, [&](Gfx& g) {
+            if (under.paint) under.paint(g, model);  // ends with mascot::push
+            else mascot::push(g);
+        });
     }
     // A status item changed on its own (the minute, the battery): the bar only.
     if (!force && current == drawn_version && status::changed()) {

@@ -28,9 +28,9 @@ void react(State state);    // play once (one round of its frames), then back to
 bool due();                 // advance to the next frame once its time has come
 bool load();                // read the current frame from the card
 void push(Gfx& g);          // draw the loaded frame; transparent pixels take the backdrop
-// What the page has behind the mascot, per screen row (a selected row is
-// highlighted): transparent pixels are drawn in that colour, row by row, so
-// the mascot looks see-through without clearing and redrawing (no flicker).
+// push() draws her over whatever the page drew there (her transparent
+// pixels are skipped); the page paints under her first.  The backdrop calls
+// remain for the boot screen's colour and do nothing to push().
 void reset_backdrop(uint16_t color);
 void set_backdrop(int screen_y, int height, uint16_t color);
 const char* describe();     // shown role's name, "off" without the file
