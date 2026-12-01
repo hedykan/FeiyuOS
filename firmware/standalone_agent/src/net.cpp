@@ -299,10 +299,12 @@ private:
 
 // One HTTPS exchange.  The TLS socket is opened here so its fd can be
 // registered for cancellation before any blocking read happens.
+bool stream_body(NetworkClient& c, bool chunked, int size, Stream& sink, uint32_t idle_ms);  // below
+
 HttpResult exchange(const char* method, const String& url, const String& api_key,
                     const String* body, Stream* stream, size_t stream_size,
                     uint32_t timeout_ms, const String* save_path = nullptr,
-                    const Headers* headers = nullptr, std::size_t max_body = 0) {
+                    const Headers* headers = nullptr, std::size_t max_body = 0, Stream* sink = nullptr) {
     HttpResult result;
     String host;
     uint16_t port;
@@ -360,6 +362,8 @@ HttpResult exchange(const char* method, const String& url, const String& api_key
         http.addHeader("Content-Type", "application/json");
     }
     http.addHeader("User-Agent", "voice-agent-terminal/1.0");
+    static const char* kTransfer[] = {"Transfer-Encoding"};
+    if (sink) http.collectHeaders(kTransfer, 1);  // stream_body reads the chunks itself
     if (stream) {
         result.status = http.sendRequest(method, stream, stream_size);
     } else if (body) {
@@ -378,6 +382,12 @@ HttpResult exchange(const char* method, const String& url, const String& api_key
         if (!file || http.writeToStream(&file) < 0) result.error = "response not saved";
         if (file) file.close();
         storage::changed(*save_path);  // written through fs(): drop the cached size
+    } else if (result.status > 0 && !cancel::requested() && sink && result.ok()) {
+        // A streamed answer: the sink takes it as it comes and stops it when it must.
+        const bool chunked = http.header("Transfer-Encoding").equalsIgnoreCase("chunked");
+        if (!stream_body(client, chunked, http.getSize(), *sink, std::min<uint32_t>(timeout_ms, 30000))) {
+            result.error = "stream stopped";
+        }
     } else if (result.status > 0 && !cancel::requested() && max_body > 0) {
         LimitedSink sink(result.body, max_body);
         http.writeToStream(&sink);
@@ -395,6 +405,73 @@ HttpResult exchange(const char* method, const String& url, const String& api_key
         result.error = "cancelled";
     }
     return result;
+}
+
+// A streamed answer's body into `sink`, read here rather than by
+// HTTPClient::writeToStream: with TLS, connected() can read false while the
+// next chunk is still on its way, and writeToStream then ends the body early
+// (every long answer from the real API stopped part-way; plain HTTP did not).
+// The body ends with its zero-size chunk (or after `size` bytes, or when the
+// server closes an unsized body); the sink taking less, or `idle_ms` without a
+// byte, stops it.  Returns false when it did not end normally.
+bool stream_body(NetworkClient& c, bool chunked, int size, Stream& sink, uint32_t idle_ms) {
+    uint8_t buf[512];
+    unsigned long last = millis();
+    const auto idle = [&] { return millis() - last > idle_ms; };
+    const auto read_line = [&](String& line) {
+        line = String();
+        while (true) {
+            uint8_t b;
+            if (c.read(&b, 1) == 1) {
+                last = millis();
+                if (b == '\n') return true;
+                if (b != '\r') line += static_cast<char>(b);
+                if (line.length() > 32) return false;  // not a chunk header
+            } else if (idle() || cancel::requested()) {
+                return false;
+            } else {
+                delay(2);
+            }
+        }
+    };
+    const auto copy = [&](long left) {
+        while (left > 0) {
+            const int got = c.read(buf, std::min<long>(left, sizeof buf));
+            if (got > 0) {
+                last = millis();
+                if (sink.write(buf, got) != static_cast<size_t>(got)) return false;
+                left -= got;
+            } else if (idle() || cancel::requested()) {
+                return false;
+            } else {
+                delay(2);
+            }
+        }
+        return true;
+    };
+    if (!chunked && size > 0) return copy(size);
+    if (!chunked) {  // until the server closes it
+        while (true) {
+            const int got = c.read(buf, sizeof buf);
+            if (got > 0) {
+                last = millis();
+                if (sink.write(buf, got) != static_cast<size_t>(got)) return false;
+            } else if (!c.connected() && c.available() <= 0) {
+                return true;
+            } else if (idle() || cancel::requested()) {
+                return false;
+            } else {
+                delay(2);
+            }
+        }
+    }
+    String line;
+    while (true) {
+        if (!read_line(line)) return false;
+        const long n = strtol(line.c_str(), nullptr, 16);
+        if (n <= 0) return true;  // the last chunk
+        if (!copy(n) || !read_line(line)) return false;  // the chunk, then its \r\n
+    }
 }
 
 bool retryable(const HttpResult& result) {
@@ -608,6 +685,22 @@ HttpResult post_segments(const String& url, const String& api_key, const std::ve
         runtime_event("http_post", url.substring(8, 40) + " status=" + result.status + " attempt=" + attempt +
                                        " sent=" + stream.total() + " bytes=" + result.body.length());
         if (!retryable(result) || attempt == attempts) break;
+        delay(400 * attempt);
+    }
+    return result;
+}
+
+HttpResult post_segments_to(const String& url, const String& api_key, const std::vector<Segment>& parts,
+                            uint32_t timeout_ms, BodySink& sink, int attempts) {
+    HttpResult result;
+    for (int attempt = 1; attempt <= attempts; ++attempt) {
+        SegmentStream stream(parts);
+        result = exchange("POST", url, api_key, nullptr, &stream, stream.total(), timeout_ms, nullptr, nullptr, 0, &sink);
+        runtime_event("http_post", url.substring(8, 40) + " status=" + result.status + " attempt=" + attempt +
+                                       " sent=" + stream.total() + " streamed" + (sink.took_any() ? "" : " nothing"));
+        const bool again = result.status != -2 && !sink.took_any() &&
+                           (result.status <= 0 || result.status >= 500 || result.ok());
+        if (!again || attempt == attempts) break;
         delay(400 * attempt);
     }
     return result;

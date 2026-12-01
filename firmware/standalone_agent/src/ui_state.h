@@ -73,6 +73,11 @@ void entry_finish(Status status, const String& summary, const String& detail, co
 void entry_step(char kind, const String& text);
 std::vector<String> live_steps(uint32_t id);  // empty unless they are `id`'s
 uint32_t live_version();  // changes with every step and when the entry finishes or waits
+// The newest entry's words as the model streams them (agent::Progress::say);
+// the Agent page takes them and turns them into bubbles.
+void entry_say(const String& delta);
+String said_take(uint32_t& id);    // the words since the last take, and whose (0: no entry yet)
+bool entry_speaking(uint32_t id);  // the newest entry, still running or waiting for the user
 void load_timeline();
 String entry_reply(uint32_t id);  // the whole reply when longer than the preview, else ""
 void set_notice(const String& text, bool error = false);

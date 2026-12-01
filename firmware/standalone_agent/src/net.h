@@ -70,6 +70,25 @@ struct Segment {
 HttpResult post_segments(const String& url, const String& api_key, const std::vector<Segment>& parts,
                          uint32_t timeout_ms, int attempts = 2);
 
+// Where a streamed answer's body goes (post_segments_to): written as it
+// arrives, a few hundred bytes at a time; taking less than it was given
+// stops the transfer (Esc, a deadline, a broken stream).
+class BodySink : public Stream {
+public:
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    size_t write(uint8_t c) override { return write(&c, 1); }
+    size_t write(const uint8_t* data, size_t n) override = 0;
+    virtual bool took_any() const = 0;  // asking again would repeat what it already passed on
+};
+
+// POST like post_segments, but a 2xx answer's body goes to `sink` as it
+// arrives (result.body stays empty); any other answer's body goes into
+// result.body as before.  Asked again only while `sink` has taken nothing.
+HttpResult post_segments_to(const String& url, const String& api_key, const std::vector<Segment>& parts,
+                            uint32_t timeout_ms, BodySink& sink, int attempts = 2);
+
 // POST JSON and write the response body to `save_path` instead of memory
 // (result.body stays empty); for responses that may be large.
 HttpResult post_json_to_file(const String& url, const String& api_key, const String& body,

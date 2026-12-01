@@ -39,7 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CASES = ROOT / "tests" / "cases"
 PCM = ROOT / "tests" / "pcm"
-ALL_PHASES = ["s0", "s1", "s2", "s2i", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13"]
+ALL_PHASES = ["s0", "s1", "s2", "s2i", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13", "s14"]
 # quick: a representative case or two per phase (<= 5 min, after every flash);
 # normal: impacted phases (auto) or a named list, run whole;
 # all: release (<= 15 min); full: everything on the device (the old `all`).
@@ -86,9 +86,9 @@ IMPACT = {
     "firmware/standalone_agent/src/packages/memory_package": ["s8"],
     "firmware/standalone_agent/src/packages/web_package": ["s8"],
     "firmware/standalone_agent/src/agent_prompt.h": ["s2", "s2i", "s6", "s7", "s8"],
-    "firmware/standalone_agent/src/agent.": ["s2", "s2i", "s7", "s8"],
+    "firmware/standalone_agent/src/agent.": ["s2", "s2i", "s7", "s8", "s14"],
     "firmware/standalone_agent/src/stt.": ["s1"],
-    "firmware/standalone_agent/src/net.": ["s1", "s3", "s8"],
+    "firmware/standalone_agent/src/net.": ["s1", "s3", "s8", "s12", "s14"],  # one key (two were here; the first was lost)
     "firmware/standalone_agent/src/ops_ssh.": ["s3", "s7", "s8"],
     "firmware/standalone_agent/src/ops_tui.": ["s4"],
     "firmware/standalone_agent/src/ops_local.": ["s2"],
@@ -108,13 +108,16 @@ IMPACT = {
     "firmware/standalone_agent/src/pkg_": ["s10", "s12"],
     "firmware/standalone_agent/src/packages/pkg_package": ["s10", "s12"],
     "tools/pkg_index.py": ["s12"],
-    "firmware/standalone_agent/src/net.": ["s8", "s12"],
     "firmware/standalone_agent/src/packages/program_package": ["s10"],
     "firmware/standalone_agent/src/packages/ask_package": ["s10"],
     "tests/programs/": ["s10"],
     "firmware/standalone_agent/src/packages/": ["s6"],
     "firmware/standalone_agent/src/packages/gfx_package": ["s13"],
-    "firmware/standalone_agent/src/ui": ["s4", "s6", "s10", "s11", "s13"],
+    "firmware/standalone_agent/src/ui": ["s4", "s6", "s10", "s11", "s13", "s14"],
+    "firmware/standalone_agent/src/speech.": ["s14"],
+    "firmware/standalone_agent/src/model_stream.": ["s14"],
+    "tools/mock_model.py": ["s14"],
+    "tests/mock_model/": ["s14"],
     "firmware/standalone_agent/src/ui_recorder.": ["s1", "s4"],
     "firmware/standalone_agent/src/worker.": ["s4", "s7"],
     "firmware/standalone_agent/src/storage.": ["s5", "s8", "s9"],
@@ -309,9 +312,12 @@ class Device:
         return json.loads(body).get("result", "")
 
     def wait_idle(self, timeout: float = 60) -> None:
+        """No job running and (0.7.6) no bubbles still playing on the Agent page."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if not self.status().get("busy"):
+            status = self.status()
+            speech = status.get("screen", {}).get("speech") or {}
+            if not status.get("busy") and not speech.get("bubbles") and not speech.get("waiting"):
                 return
             time.sleep(0.5)
         raise RuntimeError("device stayed busy")
@@ -467,9 +473,10 @@ class Report:
 
 def gateway_absent() -> tuple[bool, str]:
     gateway = host("pgrep -af 'serial_gateway|provision_standalone' | grep -v pgrep").stdout.strip()
-    # The passive console logger (make serial-log: `cat /dev/ttyACM0`) only reads.
+    # The passive console logger (make serial-log: `cat <port>`, the port given as
+    # /dev/ttyACM0 or by its /dev/serial/by-id/ name) only reads.
     usb = host("for p in $(fuser /dev/ttyACM0 2>/dev/null); do "
-               "case \"$(tr '\\0' ' ' < /proc/$p/cmdline)\" in 'cat /dev/ttyACM0 ') ;; *) echo $p;; esac; done").stdout.strip()
+               "case \"$(tr '\\0' ' ' < /proc/$p/cmdline)\" in 'cat /dev/'*) ;; *) echo $p;; esac; done").stdout.strip()
     ok = not gateway and not usb
     return ok, f"gateway_processes={gateway or 'none'} usb_serial_holders={usb or 'none'}"
 
@@ -2347,6 +2354,164 @@ end
     report.add("S13", "code_mode_gfx", "18" in text.split("【结果】")[-1][:12], text[:120])
     tool_call(device, "write", "gfx://frame/close", "")
     device.action("page_agent")
+
+
+class MockModel:
+    """tools/mock_model.py on this host, with the device's agent pointed at it
+    for the phase (agent.url in /vat/config.json); the config is put back on
+    the way out, also when a check throws."""
+
+    PORT = 18765
+
+    def __init__(self, device: "Device", log: Path) -> None:
+        self.device = device
+        self.log = log
+        self.saved = ""
+        self.process = None
+
+    def __enter__(self) -> "MockModel":
+        if self._listening():  # not ours: the device would talk to it and our log would stay empty
+            raise RuntimeError(f"port {self.PORT} is already in use; stop the other tools/mock_model.py first")
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.log.write_text("")
+        self.process = subprocess.Popen([sys.executable, str(ROOT / "tools" / "mock_model.py"), "--port", str(self.PORT),
+                                         "--log", str(self.log)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not until(lambda: self._listening(), 5) or self.process.poll() is not None:
+            raise RuntimeError("tools/mock_model.py did not start")
+        self.saved = self.device.read_file("/vat/config.json")
+        config = json.loads(self.saved or "{}")
+        host = local_ip_towards(self.device.base)
+        config.setdefault("agent", {})["url"] = f"http://{host}:{self.PORT}/chat/completions"
+        self.device.write_file("/vat/config.json", json.dumps(config, ensure_ascii=False, indent=2))
+        self.device.post("/api/reload")
+        return self
+
+    def __exit__(self, *_) -> None:
+        try:
+            if self.saved:
+                self.device.write_file("/vat/config.json", self.saved)
+                self.device.post("/api/reload")
+        finally:
+            if self.process:
+                self.process.terminate()
+                self.process.wait(timeout=5)
+
+    def _listening(self) -> bool:
+        with socket.socket() as s:
+            s.settimeout(0.3)
+            return s.connect_ex(("127.0.0.1", self.PORT)) == 0
+
+    def requests(self) -> list[dict]:
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def phase_s14(device: Device, report: Report) -> None:
+    """v0.7.6: answers stream in and the Agent page says them in bubbles.  The
+    model is tools/mock_model.py (tests/mock_model/script.json), so no model
+    calls are spent: sentences, a tool round, code blocks, tool-call markup,
+    a stream cut short, errors, the queue and fast-forward, the animation
+    setting, and thinking passed back within a turn."""
+    speech = lambda: device.status()["screen"].get("speech", {})
+
+    def say(text: str, timeout: float = 60, watch: bool = True) -> tuple[dict, list[dict]]:
+        """Run `text`; returns its record and the bubbles seen, once the bubbles
+        are done too (`watch`) or as soon as the task ends."""
+        device.wait_idle()
+        status, body = device.post("/api/job", kind="text", text=text)
+        job = json.loads(body)["id"]
+        seen = []
+        deadline = time.time() + timeout
+        record = None
+        while time.time() < deadline:  # the bubbles go on after the task: watch until they are done
+            now = speech()
+            seen += now.get("bubbles", [])
+            if record is None:
+                r = device.get_json("/api/job", id=job)
+                if r.get("status") not in ("queued", "running"):
+                    record = r
+            if record is not None and (not watch or (not now.get("bubbles") and not now.get("waiting"))):
+                return record, seen
+            time.sleep(0.2)
+        raise RuntimeError(f"job {job} timed out")
+
+    def settled(timeout: float = 30) -> list[str]:
+        """The reply box once every bubble has played."""
+        done = until(lambda: not speech().get("bubbles") and not speech().get("waiting"), timeout)
+        return speech().get("spoken", []) if done else ["(still playing)"]
+
+    device.action("page_agent")
+    with MockModel(device, Path("logs") / "mock-model-s14.jsonl") as mock:
+        record, seen = say("模拟：三句话")
+        report.add("S14", "stream_reply", record.get("status") == "done" and "带伞" in record.get("reply", ""),
+                   record.get("reply", "")[:60])
+        report.add("S14", "bubbles_shown", any(b.get("phase") == "typing" for b in seen), f"{len(seen)} bubble samples")
+        box = settled()
+        report.add("S14", "sentences", box == ["明天会下小雨。", "气温在 12 到 16 度之间！", "出门记得带伞哦？"], repr(box)[:120])
+        first = mock.requests()[-1]
+        report.add("S14", "request_streams", first.get("stream") is True, json.dumps(first, ensure_ascii=False)[:120])
+
+        record, _ = say("模拟：先读设置")
+        calls = [c.get("arguments", {}).get("target") for c in record.get("calls", [])]
+        box = settled()
+        report.add("S14", "tool_round_said",
+                   "settings://" in calls and box == ["好，我先看一下设置。", "看完了。", "动画是开着的，显示思考是关着的。"],
+                   f"calls={calls} box={box}"[:140])
+
+        record, _ = say("模拟：代码")
+        box = settled()
+        report.add("S14", "code_block_one_bubble", box == ["可以这样写：", "（代码，见详细页）", "运行后会打印 hi。"], repr(box)[:120])
+
+        record, _ = say("模拟：工具标记")
+        box = settled()
+        report.add("S14", "markup_not_said", box == ["我来处理。"], repr(box)[:120])
+
+        before = len(mock.requests())
+        record, _ = say("模拟：中途断开")
+        asked = len(mock.requests()) - before
+        report.add("S14", "cut_not_repeated", record.get("status") == "error" and "中途断了" in record.get("error", "") and asked == 1,
+                   f"status={record.get('status')} asked={asked} {record.get('error', '')[:60]}")
+
+        record, _ = say("模拟：流里报错")
+        report.add("S14", "stream_error", record.get("status") == "error" and "Insufficient Balance" in record.get("error", ""),
+                   record.get("error", "")[:80])
+        record, _ = say("模拟：接口报错")
+        report.add("S14", "http_error", record.get("status") == "error" and "401" in record.get("error", ""),
+                   record.get("error", "")[:80])
+
+        # A long answer queues; Esc (task over, words still playing) puts the rest in the box at once.
+        record, _ = say("模拟：长回答", watch=False)
+        queued = speech()
+        device.key("esc")
+        after = speech()
+        report.add("S14", "fast_forward", (queued.get("waiting", 0) > 0 or queued.get("bubbles")) and not after.get("bubbles")
+                   and not after.get("waiting") and len(after.get("spoken", [])) >= 10,
+                   f"waiting {queued.get('waiting')} -> {after.get('waiting')}, box {len(after.get('spoken', []))}")
+        mascot = device.status()["screen"].get("mascot")
+        report.add("S14", "mascot_present", mascot not in (None, ""), f"mascot={mascot}")
+
+        # Animation off: no bubbles, the sentences go straight into the box.
+        tool_call(device, "write", "settings://animation", "关")
+        try:
+            record, seen = say("模拟：三句话")
+            box = speech().get("spoken", [])
+            report.add("S14", "animation_off", not seen and len(box) == 3, f"bubbles seen {len(seen)} box {len(box)}")
+        finally:
+            tool_call(device, "write", "settings://animation", "开")
+
+        # Thinking on: the call's round comes back with its reasoning_content within the turn.
+        tool_call(device, "write", "settings://reasoning", "开")
+        try:
+            record, _ = say("模拟：思考加调用")
+            second = [r for r in mock.requests() if r.get("user", "").startswith("模拟：思考加调用") and r.get("round") == 1]
+            passed = bool(second) and "Need the battery level first." in (second[-1].get("assistant_reasoning") or [None])
+            report.add("S14", "reasoning_passed_back", record.get("status") == "done" and passed,
+                       json.dumps(second[-1] if second else {}, ensure_ascii=False)[:140])
+            report.add("S14", "reasoning_effort_low", bool(second) and second[-1].get("reasoning_effort") == "low",
+                       str(second[-1].get("reasoning_effort") if second else None))
+        finally:
+            tool_call(device, "write", "settings://reasoning", "关")
+    restored = json.loads(device.read_file("/vat/config.json") or "{}").get("agent", {}).get("url", "")
+    report.add("S14", "config_restored", f":{MockModel.PORT}/" not in restored, "agent.url back")
 
 
 def phase_s11(device: Device, report: Report) -> None:

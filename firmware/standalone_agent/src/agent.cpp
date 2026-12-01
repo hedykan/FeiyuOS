@@ -7,6 +7,7 @@
 #include "common.h"
 #include "config.h"
 #include "context.h"
+#include "model_stream.h"
 #include "net.h"
 #include "ops_ssh.h"
 #include "policy.h"
@@ -272,19 +273,61 @@ String piece(cJSON* item) {
     return json;
 }
 
-String request_head(const String& tool_choice, int max_tokens = 0, bool reasoning = false) {
+String request_head(const String& tool_choice, int max_tokens = 0, bool reasoning = false, bool stream = false) {
     const auto& cfg = config::get();
     if (max_tokens <= 0) max_tokens = static_cast<int>(cfg.agent_max_tokens);
-    return "{\"model\":" + to_json(cJSON_CreateString(cfg.agent_model.c_str())) +
+    return "{\"model\":" + to_json(cJSON_CreateString(cfg.agent_model.c_str())) + (stream ? ",\"stream\":true" : "") +
            ",\"temperature\":0,\"max_tokens\":" + String(max_tokens) + ",\"tool_choice\":\"" + tool_choice +
            "\",\"reasoning_effort\":\"" + (reasoning ? "low" : "none") + "\",\"messages\":[{\"role\":\"system\",\"content\":";
 }
 
+// A streamed answer, a few hundred bytes at a time, into `reply`; Esc and the
+// round's deadline stop it.  The words go on to `say` as they arrive.
+class StreamSink : public net::BodySink {
+public:
+    StreamSink(model_stream::Message& reply, const std::function<void(const String&)>& say, unsigned long deadline)
+        : reply_(reply), say_(say), deadline_(deadline) {}
+
+    size_t write(const uint8_t* data, size_t n) override {
+        if (!stop_.isEmpty()) return 0;
+        if (cancel::requested()) {
+            stop_ = "已取消";
+            return 0;
+        }
+        if (static_cast<long>(millis() - deadline_) > 0) {
+            stop_ = "超时";
+            return 0;
+        }
+        bytes_ += n;
+        const bool more = sse_.feed(reinterpret_cast<const char*>(data), n,
+                                    [this](const String& chunk) { return reply_.apply(chunk, say_); });
+        if (!more && !sse_.done()) {
+            stop_ = sse_.overflow() ? String("一块内容过长") : "内容异常：" + reply_.error();
+            return 0;
+        }
+        return n;  // after [DONE] the rest is let through unread
+    }
+    bool took_any() const override { return bytes_ > 0; }
+    bool complete() const {
+        return stop_.isEmpty() && reply_.error().isEmpty() && (sse_.done() || !reply_.finish_reason().isEmpty());
+    }
+    String why() const { return stop_.isEmpty() ? String("连接中途断开") : stop_; }
+    std::size_t bytes() const { return bytes_; }
+
+private:
+    model_stream::Message& reply_;
+    const std::function<void(const String&)>& say_;
+    unsigned long deadline_;
+    model_stream::SseLines sse_;
+    String stop_;
+    std::size_t bytes_ = 0;
+};
+
 // Asks the model with everything so far.  Returns the assistant message.
-cJSON* ask_model(const String& tool_choice, String& error, long budget_ms) {
+cJSON* ask_model(const String& tool_choice, String& error, long budget_ms, const Progress& progress) {
     const auto& cfg = config::get();
     const unsigned long began = millis();
-    const String head = request_head(tool_choice, 0, cfg.reasoning);
+    const String head = request_head(tool_choice, 0, cfg.reasoning, true);
     const String profiles = "},{\"role\":\"system\",\"content\":" +
                             to_json(cJSON_CreateString(profiles_message().c_str())) + "}";
     const String case_notes = context::case_fragment();
@@ -325,36 +368,43 @@ cJSON* ask_model(const String& tool_choice, String& error, long budget_ms) {
     });
     ssh::release();  // never hold an SSH session across TLS
     cJSON* message = nullptr;
-    // A body that does not parse (cut short on the way: seen once, 4 KB of an 8 KB
-    // reply) is asked for again: nothing has run yet, so the request is safe to repeat.
+    // The answer streams in: its words reach the screen as they arrive, and the
+    // body is never held whole.  A stream cut short before anything came is
+    // asked for again (nothing has run yet); one cut short after words were
+    // shown is not, or they would be said twice.
     for (int attempt = 1; attempt <= 2 && !message; ++attempt) {
         const long left = budget_ms - static_cast<long>(millis() - began);
         if (attempt > 1 && left <= 1000) break;
-        auto response = net::post_segments(cfg.agent_url, cfg.deepseek_key, parts,
-                                           std::min<long>(cfg.agent_round_timeout_ms, attempt > 1 ? left : budget_ms));
+        const long round = std::min<long>(cfg.agent_round_timeout_ms, attempt > 1 ? left : budget_ms);
+        model_stream::Message reply;
+        StreamSink sink(reply, progress.say, millis() + round);
+        auto response = net::post_segments_to(cfg.agent_url, cfg.deepseek_key, parts, round, sink);
         if (!response.ok()) {
             error = response.status == -2 ? String("已取消")
                                           : "Agent HTTP " + String(response.status) + " " +
                                                 utf8_head(response.error.isEmpty() ? response.body : response.error, 160);
             return nullptr;
         }
-        const std::size_t bytes = response.body.length();
-        cJSON* decoded = cJSON_Parse(response.body.c_str());
-        response.body = String();  // parsed: a round that writes a program is several KB, twice over until here
-        const cJSON* choices = decoded ? cJSON_GetObjectItemCaseSensitive(decoded, "choices") : nullptr;
-        const cJSON* choice = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : nullptr;
-        // Detached, not copied: a round that writes a program carries its whole source here.
-        message = cJSON_IsObject(choice) ? cJSON_DetachItemFromObjectCaseSensitive(const_cast<cJSON*>(choice), "message")
-                                         : nullptr;
-        if (!cJSON_IsObject(message)) {
-            cJSON_Delete(message);
-            message = nullptr;
-            runtime_event("agent_bad_response", String(decoded ? "no message" : "not JSON") + " bytes=" + String(bytes) +
-                                                    " attempt=" + String(attempt));
+        if (sink.complete()) {
+            message = reply.finish();
+            // The round's words end here, also those said before a call without a full stop.
+            if (progress.say && reply.any()) progress.say("\n");
+            break;
         }
-        cJSON_Delete(decoded);
+        runtime_event("agent_bad_response", "stream " + sink.why() + " bytes=" + String(sink.bytes()) +
+                                                " attempt=" + String(attempt));
+        if (!reply.error().isEmpty()) {  // the API said why (balance, a refused request): asking again would not help
+            error = "Agent 报错：" + reply.error();
+            return nullptr;
+        }
+        if (reply.any()) {
+            error = "Agent 回复中途断了（" + sink.why() + "）";
+            return nullptr;
+        }
+        error = "Agent 回复不完整（" + sink.why() + "）";  // kept if the next attempt fails too
     }
-    if (!message) error = "Agent 响应没有 assistant message";
+    if (message) error = String();
+    else if (error.isEmpty()) error = "Agent 响应没有 assistant message";
     return message;
 }
 
@@ -682,7 +732,7 @@ Outcome advance(const String* secret, const Progress& progress) {
         stage(progress, last ? String("SUMMARY") : "THINK " + String(task.steps + 1));
         String error;
         const unsigned long asked = millis();
-        cJSON* message = ask_model(last ? "none" : "auto", error, budget);
+        cJSON* message = ask_model(last ? "none" : "auto", error, budget, progress);
         task.model_ms += millis() - asked;
         if (!message) return fail(error);
         ++task.rounds;
@@ -692,7 +742,10 @@ Outcome advance(const String* secret, const Progress& progress) {
         if (count == 0 || last) {
             String content = json_str(message, "content");
             content.trim();
+            const bool cut = json_str(message, "finish_reason") == "length";
             cJSON_Delete(message);
+            // The token limit ran out before any answer (with thinking on it can all go on thinking).
+            if (content.isEmpty() && cut) return fail("回复超出长度上限，没有说出结果");
             return finish(clean_reply(content));
         }
         // Queue this round's calls (at most three).

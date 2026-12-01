@@ -33,7 +33,7 @@ wait-ready:
 # cJSON comes from the same ESP-IDF tree as the custom libraries.
 CJSON_DIR ?= ../../esp-libbuild/lib-builder/esp-idf/components/json/cJSON
 HOST_SRC := firmware/standalone_agent/src
-HOST_UNITS := $(HOST_SRC)/common_text.cpp $(HOST_SRC)/place_format.cpp $(HOST_SRC)/wifi_saved.cpp $(HOST_SRC)/ac_core.cpp $(HOST_SRC)/arena_ledger.cpp $(HOST_SRC)/ui_panel.cpp $(HOST_SRC)/web_token_core.cpp $(HOST_SRC)/ui_canvas.cpp $(HOST_SRC)/lua_meta.cpp $(HOST_SRC)/pkg_catalog.cpp $(HOST_SRC)/console_buffer.cpp $(HOST_SRC)/address_map.cpp $(HOST_SRC)/ui_compose_plan.cpp $(HOST_SRC)/gfx_api.cpp
+HOST_UNITS := $(HOST_SRC)/common_text.cpp $(HOST_SRC)/place_format.cpp $(HOST_SRC)/wifi_saved.cpp $(HOST_SRC)/ac_core.cpp $(HOST_SRC)/arena_ledger.cpp $(HOST_SRC)/ui_panel.cpp $(HOST_SRC)/web_token_core.cpp $(HOST_SRC)/ui_canvas.cpp $(HOST_SRC)/lua_meta.cpp $(HOST_SRC)/pkg_catalog.cpp $(HOST_SRC)/console_buffer.cpp $(HOST_SRC)/address_map.cpp $(HOST_SRC)/ui_compose_plan.cpp $(HOST_SRC)/gfx_api.cpp $(HOST_SRC)/model_stream.cpp $(HOST_SRC)/speech.cpp
 IREXT_C := $(wildcard $(HOST_SRC)/third_party/irext/*.c)
 host-test:
 	mkdir -p build/host
@@ -45,6 +45,7 @@ host-test:
 	python3 tools/check_usage.py
 	python3 tools/check_addresses.py
 	python3 tools/check_ui.py
+	python3 tools/check_readme.py
 
 # Corner mascot and boot animation: pack assets/mascot (and assets/boot) and
 # copy them to the card; the firmware shows them when /vat/assets/mascot.bin

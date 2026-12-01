@@ -62,6 +62,7 @@ python3 tools/vat_e2e.py --phases full         # 完整档：设备上跑全部�
 | `web.*`（Web API） | S7 |
 | `ops_lora.*`、`ops_gps.*`、`packages/lora_package`、`packages/gps_package` | S9 |
 | `ui*`（含 `ui_compose`）、`packages/gfx_package` | S13（`ui*` 同时触发 S4 S6 S10 S11） |
+| `speech`、`model_stream`、`agent`、`net`、`tools/mock_model.py`、`tests/mock_model/` | S14（`ui*` 也触发） |
 | `tests/e2e_profiles.example.json` | S3 |
 | `settings_*`、`ops_portal.*`、`web_portal.*`、文档 | 只跑 S0（设置页用例都在 S0） |
 
@@ -85,6 +86,7 @@ python3 tools/vat_e2e.py --phases full         # 完整档：设备上跑全部�
 | S8 长上下文与联网 | 需要 TF 卡。主机生成 310 KB 日志，问“第 4 个 ERROR 的错误码”：答对，且用 `memory://out/list` 取而不是重跑；完整输出存满 256 KB 并写明截断；清空对话后从归档检索答出；案卷记录、重启后自动带入（`all` 档不重启，清空对话后带入）、关闭；40 KB 窗口下单轮中位数（`all` 档各 2 轮）不超过空窗口的 2 倍；窗口超预算后压缩到 48 KB 内、摘要生成、旧事实仍可回答；联网搜索与读网页；全程最低可用堆 ≥ 40 KB |
 | S9 外设 | 需要 Cap LoRa-1262。GPS：模块有 NMEA 输出（室内不要求定位）。LoRa：状态可读；频点超出 868–923 MHz 被拒绝；未设频点时拒绝开启；未确认天线时拒绝发送；关闭后状态正确。不设置频点、不确认天线、不发射 |
 | S13 画面（0.7.5） | 合成器与 gfx 包（`docs/V075_PLAN.zh-CN.md` T3、T4）：Agent 页静置 5 秒没有整屏重画；切四个页面每次一帧、整帧推送不超过 9 条；页面往返后截图一致（除顶栏和吉祥物角）；`gfx://frame` 的颜色落在画的位置；程序 `-- @uses gfx` 60 帧动画全部上屏、每帧只推变化的条带（记录帧率和单帧最长耗时，不设过线）；画布动画每帧推送不超过 3 条；面板按 source 刷新时没变的条被跳过；旧地址 `ui://canvas` 报错给新写法；代码模式可用 gfx |
+| S14 对话页（0.7.6） | 回答流式到达、Agent 页按句冒气泡（`docs/V076_PLAN.zh-CN.md`）。**模型换成本机的 `tools/mock_model.py`**（剧本 `tests/mock_model/script.json`），不花真实模型调用：阶段开始时把设备 `/vat/config.json` 的 `agent.url` 临时指向 E2E 主机的 18765 端口，结束时（出错也会）写回原配置。检查：请求带 `stream`；打字中的气泡出现过；三句话按句收进回答框；工具轮次里的话也成句；代码块是一个气泡；写成文字的工具调用标记不出现；中途断流报错且不重发；流内报错、HTTP 报错照实显示；长回答排队后按 Esc 全部收进回答框；动画关时不出气泡；开思考时同一轮的调用消息带回 `reasoning_content`、请求带 `reasoning_effort: low`；配置已写回。E2E 进程被强杀时设备可能还指着模拟服务，下次跑 S14 前看一眼 `agent.url` |
 
 需要人在实物上确认的项目（按键手感、真实录音、扬声器、拔掉 USB 用电池运行）见 [人工验收](MANUAL_ACCEPTANCE.zh-CN.md)。
 

@@ -207,6 +207,8 @@ void wifi_saved() {
 #include "console_test.cpp"
 #include "ui_compose_test.cpp"
 #include "gfx_api_test.cpp"
+#include "model_stream_test.cpp"
+#include "speech_test.cpp"
 
 int main(int argc, char** argv) {
     if (argc > 1) fixture_dir = argv[1];
@@ -225,6 +227,8 @@ int main(int argc, char** argv) {
     lua_meta();
     pkg_catalog_tests();
     console_buffer();
+    model_stream_tests();
+    speech_tests();
     std::printf("%s: %d checks, %d failed\n", failures ? "FAILED" : "ok", checks, failures);
     return failures ? 1 : 0;
 }

@@ -10,6 +10,7 @@
 #include <math.h>
 
 #include "agent.h"
+#include "speech.h"
 #include "common.h"
 #include "config.h"
 #include "console.h"
@@ -300,25 +301,86 @@ void draw_stage(Gfx& g, int x, int y, const Entry& entry, uint16_t bg) {
     }
 }
 
+// ---------------------------------------------------------------- speech
+// The model's words as bubbles: the streamed text (said_take) is cut into
+// sentences; each is typed out in a bubble beside the mascot, held, floated
+// up, popped, and settled into its entry's reply box.  Sentences that come
+// faster than they play wait their turn (speech::Player).
+
+speech::Splitter splitter;
+speech::Player player;
+uint32_t speech_id = 0;        // the entry whose words these are
+std::vector<String> spoken;    // its sentences already in its reply box
+bool speech_open = false;      // its stream may still bring words
+unsigned long speech_frame = 0;
+
+void speech_settle() {
+    for (auto& s : player.take_settled()) spoken.push_back(s);
+}
+
+// Everything still to say goes into the reply box now (Enter to speak, Esc, a new task).
+void speech_fast_forward() {
+    player.fast_forward();
+    speech_settle();
+}
+
+// Every loop: new words in, bubbles on.
+void speech_pump() {
+    uint32_t id = 0;
+    const String text = said_take(id);
+    if (id && id != speech_id) {  // a new task: the one before has finished talking
+        speech_fast_forward();
+        splitter = speech::Splitter();
+        spoken.clear();
+        speech_id = id;
+        speech_open = true;
+    }
+    std::vector<String> out;
+    if (!text.isEmpty()) splitter.feed(text, out);
+    if (speech_open && text.isEmpty() && !entry_speaking(speech_id)) {  // its stream is over
+        splitter.finish(out);
+        speech_open = false;
+    }
+    player.set_level(config::get().animation);
+    const uint32_t now = millis();
+    for (const auto& s : out) player.push(s, now);
+    player.tick(now);
+    speech_settle();
+}
+
+bool speech_animating() { return !player.idle(); }
+
+// `to` over `from` by t (0..255), in RGB565.
+uint16_t blend(uint16_t from, uint16_t to, uint8_t t) {
+    const auto mix = [t](int a, int b) { return a + (b - a) * t / 255; };
+    const int r = mix(from >> 11, to >> 11), gr = mix((from >> 5) & 0x3F, (to >> 5) & 0x3F), b = mix(from & 0x1F, to & 0x1F);
+    return static_cast<uint16_t>((r << 11) | (gr << 5) | b);
+}
+
+constexpr int kStageHeight = 40;  // the bottom strip: the mascot and its bubble
+constexpr int kBoxInset = 8;      // reply text inside its box
+
 struct Row {
     String text;
     uint16_t color;
-    int entry;       // timeline index this row belongs to
-    bool head;       // first row of the entry (time + text + icon)
+    int entry;          // timeline index this row belongs to
+    bool head;          // first row of the entry (time, what was said, icon)
     int indent;
+    bool box = false;   // a line of the entry's reply box
+    uint8_t fade = 255; // the line settling in: 0 (background) .. 255 (its colour)
 };
 
 std::vector<Row> timeline_rows(Gfx& g, const Model& model, int selected) {
     std::vector<Row> rows;
-    const int text_w = kWidth - kPad * 2 - 44 - 14;
-    for (int i = 0; i < static_cast<int>(model.timeline.size()); ++i) {
+    const int said_w = kWidth - kPad * 2 - 44 - 14;
+    const int inner = kWidth - kPad * 2 - kBoxInset * 2;
+    const int count = model.timeline.size();
+    for (int i = 0; i < count; ++i) {
         const Entry& e = model.timeline[i];
-        rows.push_back({fit(g, e.text, text_w), kText, i, true, 0});
-        const bool is_last = i == static_cast<int>(model.timeline.size()) - 1;
-        const int inner = kWidth - kPad * 2 - 44;
-        if (e.status == Status::Running && is_last) {
-            rows.push_back({"\x01stage", kAccent, i, false, 44});
-        } else if (e.status == Status::Confirm && is_last && !model.pending.empty()) {
+        rows.push_back({fit(g, e.text, said_w), kText, i, true, 0});
+        const bool is_last = i == count - 1;
+        const bool waiting = is_last && (e.status == Status::Confirm || e.status == Status::Secret);
+        if (e.status == Status::Confirm && is_last && !model.pending.empty()) {
             const auto& p = model.pending.front();
             const String host = p.summary.indexOf("ssh://") >= 0
                                     ? p.summary.substring(p.summary.indexOf("ssh://") + 6)
@@ -329,19 +391,38 @@ std::vector<Row> timeline_rows(Gfx& g, const Model& model, int selected) {
             const int slash = host_name.indexOf('/');
             if (slash > 0) host_name = host_name.substring(0, slash);
             rows.push_back({"需要确认 · " + host_name + (p.step ? "  步骤 " + String(p.step) : String()), kWarn, i,
-                            false, 44});
+                            false, kBoxInset});
             String command = p.summary;
             const int dollar = command.indexOf("$ ");
             if (dollar >= 0) command = command.substring(dollar);
-            for (const auto& line : wrap(g, command, inner, 2)) rows.push_back({line, kText, i, false, 44});
-            rows.push_back({"Y 执行   N 取消   A 后续都执行", kMuted, i, false, 44});
+            for (const auto& line : wrap(g, command, inner, 2)) rows.push_back({line, kText, i, false, kBoxInset});
+            rows.push_back({"Y 执行   N 取消   A 后续都执行", kMuted, i, false, kBoxInset});
         } else if (e.status == Status::Secret && is_last) {
-            rows.push_back({"需要输入密码", kWarn, i, false, 44});
-            rows.push_back({fit(g, e.summary, inner), kMuted, i, false, 44});
-        } else if (i == selected && !e.summary.isEmpty()) {
-            const uint16_t color = e.status == Status::Failed ? kDanger : kText;
-            for (const auto& line : wrap(g, e.summary, inner, 2)) rows.push_back({line, color, i, false, 44});
+            rows.push_back({"需要输入密码", kWarn, i, false, kBoxInset});
+            rows.push_back({fit(g, e.summary, inner), kMuted, i, false, kBoxInset});
         }
+        // The reply box: the words said so far for the entry speaking, else its reply in short.
+        std::vector<Row> box;
+        const uint16_t color = e.status == Status::Failed ? kDanger : e.status == Status::Cancelled ? kMuted : kText;
+        if (e.id == speech_id && (!spoken.empty() || !player.idle())) {
+            for (const auto& s : spoken) {
+                for (const auto& line : wrap(g, s, inner)) box.push_back({line, kText, i, false, kBoxInset, true});
+            }
+            for (const auto& b : player.bubbles()) {  // the one settling in fades in at the end
+                if (b.phase != speech::Phase::Settling) continue;
+                const uint8_t fade = static_cast<uint8_t>(std::min(255.0f, b.progress * 255.0f));
+                for (const auto& line : wrap(g, b.text, inner)) box.push_back({line, kText, i, false, kBoxInset, true, fade});
+            }
+            // Done talking and it failed: why, under what was said.
+            if (player.idle() && !speech_open && e.status == Status::Failed && !e.summary.isEmpty()) {
+                for (const auto& line : wrap(g, e.summary, inner, 2)) box.push_back({line, kDanger, i, false, kBoxInset, true});
+            }
+            if (box.size() > 8) box.erase(box.begin(), box.end() - 8);  // the newest lines; all of it in the detail view
+        } else if (!waiting && e.status != Status::Running && !e.summary.isEmpty()) {
+            const int lines = i == selected && cursor >= 0 ? 6 : is_last ? 4 : 1;
+            for (const auto& line : wrap(g, e.summary, inner, lines)) box.push_back({line, color, i, false, kBoxInset, true});
+        }
+        rows.insert(rows.end(), box.begin(), box.end());
     }
     return rows;
 }
@@ -352,6 +433,79 @@ CursorSlide timeline_top;
 CursorSlide timeline_bottom;
 bool timeline_sliding() { return timeline_top.sliding() || timeline_bottom.sliding() || timeline_scroll.sliding(); }
 
+// One bubble in the stage, by its phase: typed out (the full text's line
+// breaks, so it does not reflow), held, floating up, popping into dots.
+void draw_bubble(Gfx& g, const speech::Bubble& b, int right) {
+    const int left = kPad;
+    const int w = right - left;
+    const auto lines = wrap(g, b.text, w - 12, 4);
+    const int h = static_cast<int>(lines.size()) * kLine + 6;
+    const int bottom = kHeight - 4;
+    const float p = b.progress;
+    if (b.phase == speech::Phase::Popping) {
+        const float cx = left + w / 2.0f, cy = bottom - 20 - h / 2.0f;
+        for (int k = 0; k < 8; ++k) {
+            const float a = k * 0.785398f;
+            const int x = static_cast<int>(cx + cosf(a) * (w / 2.0f + 10 * p));
+            const int y = static_cast<int>(cy + sinf(a) * (h / 2.0f + 8 * p));
+            g.fillRect(x - 1, y - 1, 2, 2, p < 0.5f ? kText : kMuted);
+        }
+        return;
+    }
+    const int dy = b.phase == speech::Phase::Floating ? -static_cast<int>(20 * (1 - (1 - p) * (1 - p))) : 0;
+    const int top = bottom - h + dy;
+    g.fillRoundRect(left, top, w, h, 5, kSurface);
+    if (b.phase != speech::Phase::Floating) {  // the tail, towards the mascot
+        g.fillTriangle(right - 1, bottom - 14, right - 1, bottom - 6, right + 4, bottom - 10, kSurface);
+    }
+    g.setTextColor(kText, kSurface);
+    std::size_t left_chars = b.phase == speech::Phase::Typing ? b.shown : SIZE_MAX;
+    for (std::size_t i = 0; i < lines.size() && left_chars; ++i) {
+        const std::size_t n = speech::chars(lines[i]);
+        g.drawString(left_chars < n ? speech::head_chars(lines[i], left_chars) : lines[i], left + 6, top + 3 + i * kLine);
+        left_chars -= std::min(left_chars, n);
+    }
+}
+
+// The bottom strip: the bubbles being said; else what the task is doing
+// (a quiet system bubble); else the hint, the draft or a notice.
+void draw_stage_strip(Gfx& g, const Model& model, bool mascot_on) {
+    const int y0 = kHeight - kStageHeight;
+    const int right = mascot_on ? mascot::kLeft - 6 : kWidth - kPad;
+    g.fillRect(0, y0, mascot_on ? mascot::kLeft : kWidth, kStageHeight, kBg);
+    if (mascot_on) g.fillRect(mascot::kLeft, y0, mascot::kSize, mascot::kTop - y0, kBg);
+    bool said = false;
+    for (const auto& b : player.bubbles()) {
+        if (b.phase == speech::Phase::Settling) continue;
+        draw_bubble(g, b, right);
+        said = true;
+    }
+    if (said) return;
+    const Entry* last = model.timeline.empty() ? nullptr : &model.timeline.back();
+    const int span = mascot_on ? mascot::kLeft - 2 : kWidth;
+    if (last && (last->status == Status::Running || last->status == Status::Confirm || last->status == Status::Secret)) {
+        const int h = kLine + 6;
+        const int top = kHeight - 4 - h;
+        g.drawRoundRect(kPad, top, right - kPad, h, 5, kSurface);
+        if (last->status == Status::Running) {
+            draw_stage(g, kPad + 6, top + 3, *last, kBg);
+        } else {
+            g.setTextColor(kWarn, kBg);
+            g.drawString(last->status == Status::Confirm ? "等你按 Y / N" : "等你输入密码", kPad + 6, top + 3);
+        }
+        return;
+    }
+    if (!model.notice.isEmpty()) {
+        footer(g, {model.notice, model.notice_error ? kDanger : kMuted, Align::Center}, span);
+    } else if (!model.agent_draft.isEmpty()) {
+        // The newest segment is at the end: Left keeps the end in view.
+        footer(g, {"草稿：" + model.agent_draft, kText, Align::Left, "Enter 发送"}, span);
+    } else {
+        footer(g, {voice_mode == VoiceMode::Agent ? "按住 Enter 说话" : "按住 Enter 说话（只转写）", kMuted, Align::Center},
+               span);
+    }
+}
+
 void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
     g.setFont(&cjk::cn12);
     const int count = model.timeline.size();
@@ -359,8 +513,9 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
     static compose::PerUpdate<std::vector<Row>> layout;  // laid out once for all the bands
     const auto& rows = layout.get(g, [&] { return timeline_rows(g, model, selected); });
     const int top = kBarHeight + 2;
-    const int footer_rows = (!model.busy && model.pending.empty()) || !model.notice.isEmpty() ? kLine : 0;
-    const int visible = (kHeight - top - footer_rows) / kLine;
+    const int region_top = top - 1;
+    const int visible = (kHeight - kStageHeight - region_top) / kLine;
+    const int region_bottom = region_top + visible * kLine;
 
     // Keep the selected entry's block in view (bottom-anchored like a chat).
     int last_row = rows.size() - 1;
@@ -379,8 +534,6 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
         first = std::min(first, head);
     }
     const int scroll_px = timeline_scroll.follow(first * kLine, 0);  // the rows slide to `first`
-    const int region_top = top - 1;
-    const int region_bottom = top - 1 + visible * kLine;
 
     // The highlight [bar_top, bar_bottom): the selected entry's rows, sliding there.
     int bar_top = -1;
@@ -404,8 +557,9 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
     }
 
     g.fillRect(0, kBarHeight, kWidth, top - 1 - kBarHeight, kBg);
-    if (mascot_on) mascot::reset_backdrop(kBg);  // rows beside it set their own colour below
+    if (mascot_on) mascot::reset_backdrop(kBg);
     compose::clip(g, 0, region_top, kWidth, region_bottom - region_top);  // rows half out while sliding
+    const int said_w = kWidth - kPad * 2 - 44 - 14;
     for (int r = std::max(0, scroll_px / kLine); r < static_cast<int>(rows.size()); ++r) {
         const Row& row = rows[r];
         const int y = top + r * kLine - scroll_px;
@@ -420,25 +574,8 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
         const int hl_bottom = std::min(bar_bottom, y - 1 + kLine);
         const bool lit = hl_top < hl_bottom;
         const uint16_t bg = lit && hl_top == y - 1 && hl_bottom == y - 1 + kLine ? kSurface : kBg;
-        // Rows beside the corner mascot: the background runs up to it (the mascot
-        // paints the same colour behind itself, so a selected row shows through),
-        // the text stops short of it.
-        const int right = mascot_on && y - 1 + kLine > mascot::kTop ? mascot::kLeft - 2 : kWidth;
-        const bool short_row = right < kWidth;
-        const int fill_w = short_row ? mascot::kLeft : kWidth;
-        g.fillRect(0, y - 1, fill_w, kLine, bg);  // each row clears itself
-        if (lit && bg != kSurface) g.fillRect(0, hl_top, fill_w, hl_bottom - hl_top, kSurface);
-        if (short_row && y - 1 < mascot::kTop) {  // the slice of the row above the mascot runs to the edge
-            g.fillRect(mascot::kLeft, y - 1, mascot::kSize, mascot::kTop - (y - 1), bg);
-            const int lit_end = std::min(hl_bottom, mascot::kTop);
-            if (lit && bg != kSurface && hl_top < lit_end) g.fillRect(mascot::kLeft, hl_top, mascot::kSize, lit_end - hl_top, kSurface);
-        }
-        if (short_row) {
-            mascot::set_backdrop(y - 1, kLine, bg);
-            if (lit) mascot::set_backdrop(hl_top, hl_bottom - hl_top, kSurface);
-            const int clip_top = std::max(y - 1, region_top);
-            compose::clip(g, 0, clip_top, right, std::max(0, std::min(y - 1 + kLine, region_bottom) - clip_top));
-        }
+        g.fillRect(0, y - 1, kWidth, kLine, bg);  // each row clears itself
+        if (lit && bg != kSurface) g.fillRect(0, hl_top, kWidth, hl_bottom - hl_top, kSurface);
         if (attention) g.fillRect(0, y - 1, 2, kLine, kWarn);
         else if (lit) g.fillRect(0, hl_top, 2, hl_bottom - hl_top, kAccent);
         const bool partly = lit && bg != kSurface;  // text over two colours: transparent
@@ -446,46 +583,39 @@ void draw_timeline(Gfx& g, const Model& model, bool mascot_on) {
             if (partly) g.setTextColor(fg);
             else g.setTextColor(fg, bg);
         };
-        if (row.head) {
+        if (row.head) {  // the time on the left, what was said on the right (it is the user's line)
             text_color(kMuted);
             g.drawString(e.time, kPad, y);
             text_color(e.status == Status::Cancelled ? kMuted : sel ? kAccent : kText);
-            g.drawString(short_row ? fit(g, row.text, right - kPad * 2 - 44 - 14) : row.text, kPad + 44, y);
-            icon(g, right - kPad - 10, y + 1, e.status, sel);
-        } else if (row.text == "\x01stage") {
-            draw_stage(g, kPad + row.indent, y, e, bg);
+            const String said = fit(g, row.text, said_w);
+            g.drawString(said, kWidth - kPad - 14 - g.textWidth(said), y);
+            icon(g, kWidth - kPad - 10, y + 1, e.status, sel);
         } else {
-            text_color(row.color);
-            g.drawString(short_row ? fit(g, row.text, right - kPad - row.indent) : row.text, kPad + row.indent, y);
+            text_color(row.fade == 255 ? row.color : blend(bg, row.color, row.fade));
+            g.drawString(row.text, kPad + row.indent, y);
         }
-        if (short_row) compose::clip(g, 0, region_top, kWidth, region_bottom - region_top);
+    }
+    // Each entry's reply box: a rounded outline around its lines.
+    for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+        if (!rows[r].box || (r > 0 && rows[r - 1].box && rows[r - 1].entry == rows[r].entry)) continue;
+        int end = r;
+        while (end + 1 < static_cast<int>(rows.size()) && rows[end + 1].box && rows[end + 1].entry == rows[r].entry) ++end;
+        const int y_top = top - 1 + r * kLine - scroll_px;
+        const int y_bottom = top - 1 + (end + 1) * kLine - scroll_px;
+        if (y_bottom <= region_top || y_top >= region_bottom) continue;
+        const bool sel = rows[r].entry == selected && cursor >= 0;
+        g.drawRoundRect(kPad + 2, y_top, kWidth - kPad * 2 - 4, y_bottom - y_top, 4, sel ? kAccent : kSurface);
     }
     compose::unclip(g);
 
-    // Clear what the rows did not cover.
+    // Clear what the rows did not cover, down to the stage.
     const int rows_end = std::clamp(top - 1 + static_cast<int>(rows.size()) * kLine - scroll_px, region_top, region_bottom);
-    if (mascot_on) {  // ...except the mascot's corner, which is drawn last
-        g.fillRect(0, rows_end, mascot::kLeft, kHeight - rows_end, kBg);
-        if (rows_end < mascot::kTop) g.fillRect(mascot::kLeft, rows_end, mascot::kSize, mascot::kTop - rows_end, kBg);
-    } else {
-        g.fillRect(0, rows_end, kWidth, kHeight - rows_end, kBg);
-    }
+    g.fillRect(0, rows_end, kWidth, kHeight - kStageHeight - rows_end, kBg);
     if (count == 0) {
         g.setTextColor(kMuted, kBg);
-        g.drawCentreString("还没有对话", kWidth / 2, 54);
+        g.drawCentreString("还没有对话", kWidth / 2, 46);
     }
-    if (footer_rows) {
-        const int span = mascot_on ? mascot::kLeft - 2 : kWidth;  // left of the mascot
-        if (!model.notice.isEmpty()) {
-            footer(g, {model.notice, model.notice_error ? kDanger : kMuted, Align::Center}, span);
-        } else if (!model.agent_draft.isEmpty()) {
-            // The newest segment is at the end: Left keeps the end in view.
-            footer(g, {"草稿：" + model.agent_draft, kText, Align::Left, "Enter 发送"}, span);
-        } else {
-            footer(g, {voice_mode == VoiceMode::Agent ? "按住 Enter 说话" : "按住 Enter 说话（只转写）", kMuted, Align::Center},
-                   span);
-        }
-    }
+    draw_stage_strip(g, model, mascot_on);
     if (mascot_on) mascot::push(g);
 }
 
@@ -1005,8 +1135,10 @@ mascot::State mascot_state(const Model& model) {
     if (model.timeline.empty()) return mascot::State::Idle;
     const Entry& e = model.timeline.back();
     if (e.status == Status::Failed) return mascot::State::Error;
+    if (e.status == Status::Confirm || e.status == Status::Secret) return mascot::State::Wait;
+    if (e.status == Status::Running && e.stage.startsWith("STT")) return mascot::State::Recognize;
+    if (speech_animating()) return mascot::State::Talk;  // her words are on screen
     if (e.status != Status::Running) return mascot::State::Idle;
-    if (e.stage.startsWith("STT")) return mascot::State::Recognize;
     if (e.stage.startsWith("RUN") || e.stage.startsWith("STEP")) return mascot::State::Execute;
     return mascot::State::Understand;
 }
@@ -1047,6 +1179,11 @@ void terminal_paint(Gfx& t, const Model& model) { draw_terminal(t, model); }
 void render_views(bool force) {
     // The highlight or the rows move: redraw them each frame.
     if (timeline_sliding() || help_bar.sliding() || help_list_scroll.sliding()) force = true;
+    // Bubbles being said: about 30 frames a second while they move.
+    if (current_page == Page::Agent && view == View::List && speech_animating() && millis() - speech_frame >= 33) {
+        speech_frame = millis();
+        force = true;
+    }
     const uint32_t current = version();
     // Mascot frames: its corner only.
     if (!force && current == drawn_version && mascot_live && mascot::due() && mascot::load()) {
@@ -1077,6 +1214,14 @@ void render_views(bool force) {
     mascot_live = timeline && !secret_active(model) && mascot::enabled();
     if (mascot_live) {  // the card is read before the screen is composed
         mascot::request(mascot_state(model));
+        // A task just finished well (not one read back at boot): a little hop of joy.
+        static uint32_t cheered = UINT32_MAX;
+        const Entry* newest = model.timeline.empty() ? nullptr : &model.timeline.back();
+        if (newest && cheered == UINT32_MAX) cheered = newest->id;
+        if (newest && newest->id != cheered && newest->status == Status::Done && !speech_animating()) {
+            cheered = newest->id;
+            mascot::react(mascot::State::Happy);
+        }
         mascot_live = mascot::load();
     }
     compose::frame([&](Gfx& t) {
@@ -1090,6 +1235,7 @@ void render_views(bool force) {
 // Page side of a recording: the screen is on and current before the meter
 // strip is drawn over it, and fully redrawn afterwards.
 bool record(bool (*held)()) {
+    speech_fast_forward();  // speaking again: what she had left to say goes into the reply box
     wake_screen();
     render(true);
     if (mascot_live) {  // the meter strip covers only part of the corner: hide it while recording
@@ -1337,8 +1483,8 @@ void agent_key(const Keyboard_Class::KeysState& state, const Model& model, bool 
         return;
     }
     if (!model.pending.empty() && (!busy || worker::asking())) {
-        if (has_char(state, 'y')) { action("approve"); return; }
-        if (has_char(state, 'n')) { action("reject"); return; }
+        if (has_char(state, 'y')) { mascot::react(mascot::State::Approve); action("approve"); return; }
+        if (has_char(state, 'n')) { mascot::react(mascot::State::Decline); action("reject"); return; }
         if (has_char(state, 'a')) { action("approve_all"); return; }
     }
     if (!model.agent_draft.isEmpty() && !busy && model.pending.empty()) {
@@ -1427,6 +1573,7 @@ void dispatch_keys(const Keyboard_Class::KeysState& state) {
         close_overlay();
         return;
     }
+    if (esc && speech_animating()) speech_fast_forward();
     if (esc && (busy || agent::paused())) {
         action("cancel");
         return;
@@ -1681,7 +1828,7 @@ String screen_text() {
                             : secret_active(model) ? "secret" : "list";
     cJSON_AddStringToObject(root, "page", page.web_id);
     cJSON_AddStringToObject(root, "view", view_name);
-    const char* mascot_name = mascot::describe();  // read-only: this runs on the web task
+    const char* mascot_name = mascot::describe();  // read-only (web requests run in the main loop, like the page)
     cJSON_AddStringToObject(root, "mascot", mascot_live || strcmp(mascot_name, "off") == 0 ? mascot_name : "hidden");
     cJSON_AddStringToObject(root, "header", page.header(model).c_str());
     cJSON_AddStringToObject(root, "status", status::line().c_str());  // the top bar's items
@@ -1702,6 +1849,22 @@ String screen_text() {
         cJSON_AddStringToObject(c, "status", h.status.c_str());
         cJSON_AddStringToObject(c, "wait", w == console::Wait::Line ? "line" : w == console::Wait::Key ? "key" : "");
         cJSON_AddBoolToObject(c, "list", program_list);
+    }
+    {  // the Agent page's speech: bubbles on screen, sentences waiting, the reply box so far
+        static const char* const kPhases[] = {"typing", "holding", "floating", "popping", "settling"};
+        cJSON* sp = cJSON_AddObjectToObject(root, "speech");
+        cJSON_AddNumberToObject(sp, "entry", speech_id);
+        cJSON* bubbles = cJSON_AddArrayToObject(sp, "bubbles");
+        for (const auto& b : player.bubbles()) {
+            cJSON* item = cJSON_CreateObject();
+            cJSON_AddStringToObject(item, "text", b.text.c_str());
+            cJSON_AddStringToObject(item, "phase", kPhases[static_cast<int>(b.phase)]);
+            cJSON_AddNumberToObject(item, "shown", b.shown);
+            cJSON_AddItemToArray(bubbles, item);
+        }
+        cJSON_AddNumberToObject(sp, "waiting", player.waiting());
+        cJSON* box = cJSON_AddArrayToObject(sp, "spoken");
+        for (const auto& line : spoken) cJSON_AddItemToArray(box, cJSON_CreateString(line.c_str()));
     }
     cJSON_AddNumberToObject(root, "canvas_frame", overlay::canvas_frame());
     cJSON_AddStringToObject(root, "canvas_error", overlay::canvas_error());
@@ -1741,6 +1904,8 @@ void loop() {
         worker::submit({worker::Kind::TerminalObserve});
     }
     if (worker::busy()) note_activity();
+    speech_pump();
+    if (speech_animating()) note_activity();  // the screen stays on while she talks
     refresh_detail();
     render();
     // A program saved or removed while the page is open (the agent wrote one): the

@@ -135,6 +135,8 @@ constexpr std::size_t kLiveSteps = 16;
 std::vector<String> live;
 uint32_t live_id = 0;
 uint32_t live_changes = 0;
+String said;          // the newest entry's streamed words not yet taken by the page
+uint32_t said_id = 0;
 }  // namespace
 
 uint32_t entry_begin(const String& text) {
@@ -144,6 +146,8 @@ uint32_t entry_begin(const String& text) {
     live.clear();
     live_id = entry.id;
     ++live_changes;
+    said = String();
+    said_id = entry.id;
     entry.time = clock_now();
     entry.text = utf8_head(text, 120);
     entry.started_ms = millis();
@@ -204,6 +208,29 @@ std::vector<String> live_steps(uint32_t id) {
 uint32_t live_version() {
     Lock lock;
     return live_changes;
+}
+
+void entry_say(const String& delta) {
+    Lock lock;
+    const Entry* entry = last_entry();
+    if (!entry || entry->id != said_id || said.length() > 4096) return;  // the page takes it every frame
+    said += delta;
+    ++model.version;
+}
+
+String said_take(uint32_t& id) {
+    Lock lock;
+    id = said_id;
+    String out = said;
+    said = String();
+    return out;
+}
+
+bool entry_speaking(uint32_t id) {
+    Lock lock;
+    const Entry* entry = last_entry();
+    return entry && entry->id == id &&
+           (entry->status == Status::Running || entry->status == Status::Confirm || entry->status == Status::Secret);
 }
 
 // One slot per entry id, reused every 32 entries (the timeline keeps 20).

@@ -27,7 +27,7 @@ namespace vat::worker {
 namespace {
 
 void agent_stage(const String& stage);
-const agent::Progress kAgentProgress{agent_stage, ui::entry_step};  // the record shows each step live
+const agent::Progress kAgentProgress{agent_stage, ui::entry_step, ui::entry_say};  // the record shows each step live
 void heap_mark(const String& next);  // below: records each step's heap low, then shows the stage
 
 constexpr uint32_t kStackBytes = 24576;  // peak 15.4-16 KB (libssh + mbedTLS, full E2E); 1.5x headroom (was 32 KB)

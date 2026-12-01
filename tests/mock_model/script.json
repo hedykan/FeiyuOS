@@ -1,0 +1,34 @@
+[
+  {"match": "模拟：三句话", "rounds": [
+    {"say": "明天会下小雨。气温在 12 到 16 度之间！出门记得带伞哦？", "chunk": 3, "delay_ms": 40}
+  ]},
+  {"match": "模拟：先读设置", "rounds": [
+    {"say": "好，我先看一下设置。", "calls": [{"name": "read", "arguments": {"target": "settings://"}}]},
+    {"say": "看完了。动画是开着的，显示思考是关着的。"}
+  ]},
+  {"match": "模拟：思考", "rounds": [
+    {"think": "The user wants a short answer; no tool needed.", "say": "这个不用查，答案是 42。"}
+  ]},
+  {"match": "模拟：思考加调用", "rounds": [
+    {"think": "Need the battery level first.", "calls": [{"name": "read", "arguments": {"target": "device://local/battery"}}]},
+    {"think": "Got it.", "say": "电量查好了。"}
+  ]},
+  {"match": "模拟：代码", "rounds": [
+    {"say": "可以这样写：\n```lua\nprint(\"hi\")\n```\n运行后会打印 hi。"}
+  ]},
+  {"match": "模拟：工具标记", "rounds": [
+    {"say": "我来处理。<｜DSML｜function_calls><｜DSML｜invoke name=\"read\">x</｜DSML｜invoke></｜DSML｜function_calls>"}
+  ]},
+  {"match": "模拟：中途断开", "rounds": [
+    {"say": "这句话说到一半就会断掉，后面的不会来。", "cut": 9, "delay_ms": 60}
+  ]},
+  {"match": "模拟：流里报错", "rounds": [
+    {"error": "Insufficient Balance"}
+  ]},
+  {"match": "模拟：接口报错", "rounds": [
+    {"status": 401, "error": "Authentication Fails"}
+  ]},
+  {"match": "模拟：长回答", "rounds": [
+    {"say": "第一句。第二句。第三句。第四句。第五句。第六句。第七句。第八句。这一句比较长，用来看超过四十个字的句子会不会在逗号的地方被切开，切开以后还能不能读顺。最后一句。", "chunk": 6, "delay_ms": 10}
+  ]}
+]

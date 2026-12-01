@@ -355,8 +355,8 @@ void card_ready() {
         scripted = true;
         entrance_ms = length_of(enter_state);
     } else if (room && sheet.open(kMascotFile)) {
-        enter_state = 0;  // the corner mascot's idle frames slide in
-        wait_state = 0;
+        enter_state = std::max(0, sheet.find("idle"));  // the corner mascot's idle frames slide in
+        wait_state = enter_state;
     }
     const std::size_t frame = SpriteSheet::kSize * SpriteSheet::kSize;
     const std::size_t enter_bytes = enter_state >= 0 ? sheet.frames(enter_state) * frame : 0;

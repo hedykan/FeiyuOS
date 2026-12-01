@@ -45,10 +45,12 @@ enum class Answer { Approve, Reject, ApproveAll, Secret };
 // timeline's status line) and each step (the record's detail view, live).
 // Step kinds: 'T' the model's thinking, 'S' what it said along with its calls,
 // 'C' a call starting, 'W' a call waiting for the user, 'R' a call's result,
-// 'X' a call refused or not run.
+// 'X' a call refused or not run.  `say` gets the model's words as they
+// stream in (the Agent page's bubbles); it may be empty.
 struct Progress {
     std::function<void(const String& stage)> stage;
     std::function<void(char kind, const String& text)> step;
+    std::function<void(const String& delta)> say;
 };
 
 // One call in a line: "exec 开发机 $ df -h", "write ui://panel/天气".
