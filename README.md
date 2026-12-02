@@ -28,7 +28,7 @@
 
 | 项 | 基线 |
 |:--|:--|
-| 设备 | M5Stack Cardputer Adv（ESP32-S3FN8，双核 240 MHz）；可选 Cap LoRa-1262（GPS + LoRa，见 [硬件基线](docs/TECHNICAL_RESEARCH.zh-CN.md#硬件基线)） |
+| 设备 | M5Stack Cardputer Adv（ESP32-S3FN8，双核 240 MHz）；可选 Cap LoRa-1262（GPS + LoRa，见 [硬件基线](docs/TECHNICAL_RESEARCH.zh-CN.md#硬件基线)）。原版 Cardputer 可以刷同一个固件，但我们手上没有、**未实测**；它没有 IMU，也接不了 Cap LoRa-1262，遇到问题请[提 issue](https://github.com/hedykan/FeiyuOS/issues) |
 | Flash / PSRAM | 8 MB / 无 |
 | 屏幕 | 240×135 |
 | 输入 | 56 键键盘、G0 按键（Btn0）、SPM1423 麦克风 |

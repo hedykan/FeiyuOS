@@ -17,15 +17,26 @@
 // in ~/.config/feiyuos/m5burner_web_token (mode 600) and never printed.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { changeLog } from './release_notes.mjs';
 
 const API = 'https://burner.m5stack.com/api/v1';
 const TOKEN_FILE = join(homedir(), '.config/feiyuos/m5burner_web_token');
-const CONFIG = join(dirname(fileURLToPath(import.meta.url)), 'm5burner.json');
+// The listing: tools/m5burner.json (Cardputer Adv), or another listing's file in
+// M5BURNER_CONFIG (tools/m5burner-cardputer.json: the original Cardputer).  Besides
+// the store's fields a listing file may hold web_device_ids, cover_subtitle and
+// notes_intro (a paragraph put before every version's change log).
+const CONFIG = process.env.M5BURNER_CONFIG
+  ? resolve(process.env.M5BURNER_CONFIG)
+  : join(dirname(fileURLToPath(import.meta.url)), 'm5burner.json');
+
+// This version's change log, after the listing's opening paragraph when it has one.
+function notesFor(config, version) {
+  return (config.notes_intro ? config.notes_intro + '\n\n' : '') + changeLog(version);
+}
 const WEB = {
-  deviceIds: ['2093000000000000012'], // Cardputer ADV
+  deviceIds: ['2093000000000000012'], // Cardputer ADV (a listing's web_device_ids replace it; Cardputer: 1897100000000000005)
   categoryIds: ['2190000000000000011'], // AI & Assistants
 };
 
@@ -138,10 +149,15 @@ function fields(version, isPublic) {
 async function upload(version, firmwarePath, coverPath, isPublic) {
   if (!version || !firmwarePath || !coverPath) die('usage: upload <version> <firmware.bin> <cover.png> [public]');
   const { config, form } = fields(version, isPublic);
+  try {
+    form.append('versionDescription', notesFor(config, version));
+  } catch (error) {
+    die(error.message);
+  }
   form.append('firmwareName', config.name);
   form.append('firmwareDescription', config.description);
   form.append('categoryIds', JSON.stringify(WEB.categoryIds));
-  form.append('deviceIds', JSON.stringify(WEB.deviceIds));
+  form.append('deviceIds', JSON.stringify(config.web_device_ids ?? WEB.deviceIds));
   form.append('binFile', new Blob([readFileSync(firmwarePath)]), basename(firmwarePath));
   form.append('coverFile', new Blob([readFileSync(coverPath)], { type: 'image/png' }), basename(coverPath));
   const data = await call('POST', '/firmwares', form);
@@ -151,17 +167,15 @@ async function upload(version, firmwarePath, coverPath, isPublic) {
 // The web app adds a version by uploading under the existing firmware name.
 async function version(name, firmwarePath, isPublic) {
   if (!name || !firmwarePath) die('usage: version <version> <firmware.bin> [public]');
-  let notes;
+  const { config, form } = fields(name, isPublic);
   try {
-    notes = changeLog(name);  // docs/releases/<version>.md: what this version changed
+    form.append('versionDescription', notesFor(config, name));  // docs/releases/<version>.md: what this version changed
   } catch (error) {
     die(error.message);
   }
-  const { config, form } = fields(name, isPublic);
-  form.append('versionDescription', notes);
   form.append('firmwareName', config.name);
   form.append('categoryIds', JSON.stringify(WEB.categoryIds));
-  form.append('deviceIds', JSON.stringify(WEB.deviceIds));
+  form.append('deviceIds', JSON.stringify(config.web_device_ids ?? WEB.deviceIds));
   form.append('binFile', new Blob([readFileSync(firmwarePath)]), basename(firmwarePath));
   const data = await call('POST', '/firmwares', form);
   const result = data.data ?? data;

@@ -18,14 +18,31 @@
 // goes over HTTPS.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { changeLog } from './release_notes.mjs';
 
 const API = 'https://m5burner-api.m5stack.com';
 const LOGIN = 'https://uiflow2.m5stack.com/api/v1/account/login';
 const TOKEN_FILE = join(homedir(), '.config/feiyuos/m5burner_token');
-const CONFIG = join(dirname(fileURLToPath(import.meta.url)), 'm5burner.json');
+// The listing: tools/m5burner.json (Cardputer Adv), or another listing's file in
+// M5BURNER_CONFIG (tools/m5burner-cardputer.json: the original Cardputer).  Besides
+// the store's fields a listing file may hold web_device_ids, cover_subtitle and
+// notes_intro (a paragraph put before every version's change log).
+const CONFIG = process.env.M5BURNER_CONFIG
+  ? resolve(process.env.M5BURNER_CONFIG)
+  : join(dirname(fileURLToPath(import.meta.url)), 'm5burner.json');
+
+// The store's fields of the listing (its local settings left out).
+function storeFields(config) {
+  const { web_device_ids: _ids, cover_subtitle: _cover, notes_intro: _intro, ...fields } = config;
+  return fields;
+}
+
+// This version's change log, after the listing's opening paragraph when it has one.
+function notesFor(config, version) {
+  return (config.notes_intro ? config.notes_intro + '\n\n' : '') + changeLog(version);
+}
 
 function die(message) {
   console.error(message);
@@ -136,8 +153,16 @@ async function list() {
 async function upload(version, firmwarePath, coverPath) {
   if (!version || !firmwarePath || !coverPath) die('usage: upload <version> <firmware.bin> <cover.png>');
   const config = JSON.parse(readFileSync(CONFIG, 'utf8'));
+  let notes;
+  try {
+    notes = notesFor(config, version);
+  } catch (error) {
+    die(error.message);
+  }
   const form = new FormData();
-  for (const [key, value] of Object.entries({ ...config, version })) form.append(key, String(value));
+  for (const [key, value] of Object.entries({ ...storeFields(config), version, change_log: notes })) {
+    form.append(key, String(value));
+  }
   form.append('firmware', new Blob([readFileSync(firmwarePath)]), basename(firmwarePath));
   form.append('cover', new Blob([readFileSync(coverPath)]), basename(coverPath));
   const data = await call('POST', '/api/admin/firmware', form);
@@ -157,12 +182,12 @@ async function version(name, firmwarePath) {
   if ((existing.versions ?? []).some((v) => v.version === name)) die(`${name} is already uploaded`);
   let notes;
   try {
-    notes = changeLog(name);
+    notes = notesFor(config, name);
   } catch (error) {
     die(error.message);
   }
   const form = new FormData();
-  const fields = { ...config, author: existing.author, version: name, cover: 'null', change_log: notes };
+  const fields = { ...storeFields(config), author: existing.author, version: name, cover: 'null', change_log: notes };
   for (const [key, value] of Object.entries(fields)) form.append(key, String(value));
   form.append('firmware', new Blob([readFileSync(firmwarePath)]), basename(firmwarePath));
   await call('POST', '/api/admin/firmware', form);

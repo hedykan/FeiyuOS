@@ -28,7 +28,7 @@ Recording, the agent loop, programs, SSH, the interface and the settings all run
 
 | Item | Baseline |
 |:--|:--|
-| Device | M5Stack Cardputer Adv (ESP32-S3FN8, dual core 240 MHz); optional Cap LoRa-1262 (GPS + LoRa, see the [hardware baseline](docs/TECHNICAL_RESEARCH.zh-CN.md#硬件基线)) |
+| Device | M5Stack Cardputer Adv (ESP32-S3FN8, dual core 240 MHz); optional Cap LoRa-1262 (GPS + LoRa, see the [hardware baseline](docs/TECHNICAL_RESEARCH.zh-CN.md#硬件基线)). The original Cardputer can run the same firmware, but we have none and it is **untested**; it has no IMU and cannot take the Cap LoRa-1262. Please [open an issue](https://github.com/hedykan/FeiyuOS/issues) for any problem |
 | Flash / PSRAM | 8 MB / none |
 | Screen | 240×135 |
 | Input | 56-key keyboard, G0 button (Btn0), SPM1423 microphone |
